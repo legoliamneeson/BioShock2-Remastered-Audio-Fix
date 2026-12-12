@@ -224,6 +224,7 @@ typedef struct {
     volatile float px, py, pz;
     volatile float pan_level;
     volatile float cg_gain;
+    float cur_gain;
     volatile int pos_valid;
     float dly[HRTF_DLY_N];
     int wpos;
@@ -333,8 +334,9 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
             }
         }
         {
-            /* Apply EventCategory ChannelGroup gain at full 1.0 punch + tanhf soft-clip */
-            float g = s->cg_gain;
+            /* Smoothly slew EventCategory gain per-sample (eliminates gain-step pops) + tanhf soft-clip */
+            float tgt_g = s->cg_gain;
+            float cg = s->cur_gain;
             float tmp[1024];
             unsigned off = 0;
             while (off < len) {
@@ -342,13 +344,15 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
                 unsigned k;
                 if (blk > 1024) blk = 1024;
                 for (k = 0; k < blk; k++) {
-                    float v = in[(size_t)(off + k) * (size_t)inch] * g;
+                    cg += (tgt_g - cg) * 0.01f;
+                    float v = in[(size_t)(off + k) * (size_t)inch] * cg;
                     if (v > 0.95f || v < -0.95f) v = tanhf(v);
                     tmp[k] = v;
                 }
                 atmos_push_obj(slot_idx, tmp, blk, 1, sx, sy, sz, valid);
                 off += blk;
             }
+            s->cur_gain = cg;
         }
         /* Keep a light (-22 dB) send into the room reverb bed so 3D Atmos objects
            stay crisp & pronounced while still exciting overhead reverb */
@@ -545,6 +549,7 @@ static SpatialSlot *pool_acquire(void *ch)
         slot->pos_valid = 0;
         slot->pan_level = 1.0f;
         slot->cg_gain = 1.0f;
+        slot->cur_gain = 0.0f; /* fade in smoothly from 0 on new sound */
         memset(slot->dly, 0, sizeof slot->dly);
         slot->shLx1 = slot->shLy1 = slot->shRx1 = slot->shRy1 = 0.0f;
         slot->bqLx1 = slot->bqLx2 = slot->bqLy1 = slot->bqLy2 = 0.0f;
