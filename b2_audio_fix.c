@@ -284,7 +284,9 @@ static float calc_group_gain(void *grp)
         grp = par;
         depth++;
     }
-    return clampf(g, 0.0f, 1.5f);
+    /* Gentle sqrt curve keeps quiet ambience/water tame while bringing 3D Atmos objects
+       (which fmod_event nested categories attenuate to ~0.13) back up to full 3D presence */
+    return clampf(sqrtf(clampf(g, 0.0f, 2.0f)), 0.0f, 1.35f);
 }
 
 static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned len, int inch, int outch)
