@@ -196,6 +196,8 @@ static SndFmt_t p_sndGetFormat;
 static ChMix_t p_chSpeakerMix;
 static ChMix_t o_setSpeakerMix;
 static ChPl_t o_set3DPanLevel;
+typedef int (__stdcall *ChSetMode_t)(void *, unsigned);
+static ChSetMode_t o_chSetMode;
 static ChPlayQ_t p_chIsPlaying, p_chGetPaused;
 static ChSetCG_t o_setChannelGroup;
 static SysListen_t o_set3DListener;
@@ -563,6 +565,36 @@ static SpatialSlot *pool_acquire(void *ch)
 }
 
 /* ----------------------------------------------------------- FMOD hooks */
+static int __stdcall setmode_hook(void *ch, unsigned mode)
+{
+    int r = o_chSetMode(ch, mode);
+    if (r == 0 && (mode & 0x10) && (cfg.hrtf_on || g_atmos_on) && g_pool_ready && o_setChannelGroup && !pool_find(ch)) {
+        unsigned char is_paused = 0;
+        if (p_chGetPaused && p_chGetPaused(ch, &is_paused) == 0 && is_paused) {
+            void *prev_grp = NULL;
+            float g = 1.0f;
+            if (p_chGetCG) p_chGetCG(ch, &prev_grp);
+            if (prev_grp) g = calc_group_gain(prev_grp);
+            if (g >= 0.02f) {
+                SpatialSlot *s = pool_acquire(ch);
+                if (s && s->cg) {
+                    if (prev_grp && prev_grp != s->cg) {
+                        s->parent_cg = prev_grp;
+                        s->cg_gain = g;
+                    }
+                    if (o_set3DPanLevel) o_set3DPanLevel(ch, 0.0f);
+                    if (o_setSpeakerMix) o_setSpeakerMix(ch, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                    else if (p_chSpeakerMix) p_chSpeakerMix(ch, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                    o_setChannelGroup(ch, s->cg);
+                    if (InterlockedIncrement(&g_slot_logs) <= 30)
+                        logf_("[%s] 3D event -> slot %d (gain=%.2f via paused setMode)", g_atmos_on ? "SpatialAtmos" : "HRTF", (int)(s - g_slots), s->cg_gain);
+                }
+            }
+        }
+    }
+    return r;
+}
+
 static int __stdcall setcg_hook(void *ch, void *grp)
 {
     if ((cfg.hrtf_on || g_atmos_on) && g_pool_ready && grp) {
@@ -886,6 +918,7 @@ static void install_hooks(void)
         }
         if (cfg.hrtf_on || cfg.spatial_atmos) {
             o_setChannelGroup = (ChSetCG_t)hook_fn(fm, "?setChannelGroup@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PAVChannelGroup@2@@Z", "fmodex::Channel::setChannelGroup", (void *)setcg_hook, PRO6, 6);
+            o_chSetMode = (ChSetMode_t)hook_fn(fm, "?setMode@Channel@FMOD@@QAG?AW4FMOD_RESULT@@I@Z", "fmodex::Channel::setMode (3D capture)", (void *)setmode_hook, PRO6, 6);
         }
     } else {
         logf_("ERROR: fmodex.dll not loaded");
