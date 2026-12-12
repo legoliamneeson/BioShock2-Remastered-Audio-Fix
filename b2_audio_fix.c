@@ -558,8 +558,9 @@ static int __stdcall setcg_hook(void *ch, void *grp)
 {
     if ((cfg.hrtf_on || g_atmos_on) && g_pool_ready && grp) {
         SpatialSlot *s = pool_find(ch);
-        if (s && s->cg && grp != s->cg && p_cgAddGroup) {
-            p_cgAddGroup(grp, s->cg);
+        if (s && s->cg && grp != s->cg) {
+            /* Keep s->cg safely parented under master so temporary fmod_event groups
+               never mute/destroy it; just track grp's volume! */
             s->parent_cg = grp;
             s->cg_gain = calc_group_gain(grp);
             return 0;
@@ -599,8 +600,7 @@ static int __stdcall set3dattr_hook(void *ch, const FmodVec *pos, const FmodVec 
             if (g >= 0.02f) {
                 s = pool_acquire(ch);
                 if (s && s->cg) {
-                    if (prev_grp && prev_grp != s->cg && p_cgAddGroup) {
-                        p_cgAddGroup(prev_grp, s->cg);
+                    if (prev_grp && prev_grp != s->cg) {
                         s->parent_cg = prev_grp;
                         s->cg_gain = g;
                     }
