@@ -185,6 +185,8 @@ typedef int (__stdcall *CatGetInfo_t)(void *, int *, char **);
 
 static SysInit_t o_init;
 static SysFmt_t p_getSoftwareFormat;
+static SetI_t p_setSoftwareChannels;
+static ObjPtr_t p_getAdvanced, p_setAdvanced;
 static ObjPtr2_t p_createDSP, p_cgAddDSP, p_createCG;
 typedef int (__stdcall *CGGetVol_t)(void *, float *);
 static ObjPtr_t p_cgAddGroup, p_getMasterCG, p_chGetCG, p_cgGetParent;
@@ -698,12 +700,30 @@ static int __stdcall set3dpanlevel_hook(void *ch, float lvl)
 static int __stdcall init_hook(void *sys, int maxch, unsigned flags, void *extra)
 {
     int r;
+    int adv[64];
     HMODULE fm = GetModuleHandleW(L"fmodex.dll");
     SetI_t ssm = fm ? (SetI_t)GetProcAddress(fm, "?setSpeakerMode@System@FMOD@@QAG?AW4FMOD_RESULT@@W4FMOD_SPEAKERMODE@@@Z") : NULL;
     GetI_t gsm = fm ? (GetI_t)GetProcAddress(fm, "?getSpeakerMode@System@FMOD@@QAG?AW4FMOD_RESULT@@PAW4FMOD_SPEAKERMODE@@@Z") : NULL;
 
     if (cfg.min_channels > maxch) maxch = cfg.min_channels;
     logf_("FMOD System::init(maxchannels=%d, flags=0x%x)", maxch, flags);
+
+    /* Bump real software voices (default is only 64!) and codec decoders to prevent voice cutouts */
+    if (p_setSoftwareChannels) {
+        r = p_setSoftwareChannels(sys, cfg.min_channels > 128 ? cfg.min_channels : 256);
+        logf_("[ok] setSoftwareChannels(%d) -> %d", cfg.min_channels > 128 ? cfg.min_channels : 256, r);
+    }
+    if (p_getAdvanced && p_setAdvanced) {
+        memset(adv, 0, sizeof adv);
+        adv[0] = 96; /* sizeof(FMOD_ADVANCEDSETTINGS) in FMOD Ex 4.44 */
+        if (p_getAdvanced(sys, adv) == 0) {
+            if (adv[1] < 128) adv[1] = 128; /* maxMPEGcodecs */
+            if (adv[2] < 128) adv[2] = 128; /* maxADPCMcodecs */
+            if (adv[5] < 128) adv[5] = 128; /* maxVORBIScodecs */
+            r = p_setAdvanced(sys, adv);
+            logf_("[ok] setAdvancedSettings(codecs=128) -> %d", r);
+        }
+    }
 
     if (cfg.spatial_atmos && ssm) {
         r = ssm(sys, 6); /* FMOD_SPEAKERMODE_7POINT1 */
@@ -829,6 +849,9 @@ static void install_hooks(void)
 
     if (fm) {
         p_getSoftwareFormat = (SysFmt_t)GetProcAddress(fm, "?getSoftwareFormat@System@FMOD@@QAG?AW4FMOD_RESULT@@PAHPAW4FMOD_SOUND_FORMAT@@00PAW4FMOD_DSP_RESAMPLER@@0@Z");
+        p_setSoftwareChannels = (SetI_t)GetProcAddress(fm, "?setSoftwareChannels@System@FMOD@@QAG?AW4FMOD_RESULT@@H@Z");
+        p_getAdvanced = (ObjPtr_t)GetProcAddress(fm, "?getAdvancedSettings@System@FMOD@@QAG?AW4FMOD_RESULT@@PAUFMOD_ADVANCEDSETTINGS@@@Z");
+        p_setAdvanced = (ObjPtr_t)GetProcAddress(fm, "?setAdvancedSettings@System@FMOD@@QAG?AW4FMOD_RESULT@@PAUFMOD_ADVANCEDSETTINGS@@@Z");
         p_createDSP = (ObjPtr2_t)GetProcAddress(fm, "?createDSP@System@FMOD@@QAG?AW4FMOD_RESULT@@PAUFMOD_DSP_DESCRIPTION@@PAPAVDSP@2@@Z");
         p_cgAddDSP = (ObjPtr2_t)GetProcAddress(fm, "?addDSP@ChannelGroup@FMOD@@QAG?AW4FMOD_RESULT@@PAVDSP@2@PAPAVDSPConnection@2@@Z");
         p_createCG = (ObjPtr2_t)GetProcAddress(fm, "?createChannelGroup@System@FMOD@@QAG?AW4FMOD_RESULT@@PBDPAPAVChannelGroup@2@@Z");
