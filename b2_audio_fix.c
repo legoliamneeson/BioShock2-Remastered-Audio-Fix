@@ -371,11 +371,12 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
         return 0;
     }
 
-    /* Per-source 3D spherical HRTF (Woodworth ITD + Brown-Duda ILD + KEMAR elevation) */
+    /* Per-source 3D spherical HRTF (Woodworth ITD + Broadband & Brown-Duda ILD + KEMAR elevation) */
     {
         float sr = (float)(g_rate > 8000 ? g_rate : 48000);
         float pan = s->pan_level;
         float tgt_dL = 0.0f, tgt_dR = 0.0f;
+        float gL = 1.0f, gR = 1.0f;         /* broadband ILD */
         float aL = 1.0f, aR = 1.0f, back_att = 1.0f;
         float notch_hz = 8000.0f, notch_db = 0.0f;
 
@@ -394,7 +395,7 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
                     rx /= rl; ry /= rl; rz /= rl;
                     float dx = s->px - lp.x, dy = s->py - lp.y, dz = s->pz - lp.z;
                     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-                    if (dist >= 45.0f) {
+                    if (dist >= 0.5f) {
                         float lx = (dx * rx + dy * ry + dz * rz) / dist;
                         float ly = (dx * lu.x + dy * lu.y + dz * lu.z) / dist;
                         float lz = (dx * lf.x + dy * lf.y + dz * lf.z) / dist;
@@ -404,20 +405,23 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
                         if (itd_samp > (float)(HRTF_DLY_N - 4)) itd_samp = (float)(HRTF_DLY_N - 4);
                         if (lat > 0.0f) { tgt_dL = itd_samp; tgt_dR = 0.0f; }
                         else            { tgt_dL = 0.0f; tgt_dR = itd_samp; }
-                        aR = clampf(1.0f + 0.55f * (lat - 1.0f) * pan, 0.20f, 1.0f);
-                        aL = clampf(1.0f + 0.55f * (-lat - 1.0f) * pan, 0.20f, 1.0f);
-                        if (lz < 0.0f) back_att = 1.0f + 0.35f * lz * pan;
+                        /* Broadband ILD + Brown-Duda frequency-dependent head shadow */
+                        gR = clampf(1.0f + 0.15f * lat * pan - (lat < 0.0f ? -0.55f * lat * pan : 0.0f), 0.30f, 1.15f);
+                        gL = clampf(1.0f - 0.15f * lat * pan - (lat > 0.0f ?  0.55f * lat * pan : 0.0f), 0.30f, 1.15f);
+                        aR = clampf(1.0f + 0.65f * (lat - 1.0f) * pan, 0.14f, 1.0f);
+                        aL = clampf(1.0f + 0.65f * (-lat - 1.0f) * pan, 0.14f, 1.0f);
+                        if (lz < 0.0f) back_att = 1.0f + 0.50f * lz * pan; /* down to 0.50 behind */
                         float elev = asinf(clampf(ly, -1.0f, 1.0f));
                         float en = elev * (2.0f / 3.14159265f);
-                        notch_hz = 7800.0f + en * (en > 0.0f ? 3400.0f : 2300.0f);
+                        notch_hz = 7800.0f + en * (en > 0.0f ? 3600.0f : 2600.0f);
                         if (notch_hz > sr * 0.42f) notch_hz = sr * 0.42f;
-                        notch_db = -5.5f * pan * (0.35f + 0.65f * fabsf(en));
+                        notch_db = -8.0f * pan * (0.35f + 0.65f * fabsf(en));
                     }
                 }
             }
         }
 
-        float k_sh = 1.0f / tanf(3.14159265f * 1800.0f / sr);
+        float k_sh = 1.0f / tanf(3.14159265f * 1300.0f / sr);
         float inv_sh = 1.0f / (1.0f + k_sh);
         float b0L = (aL * back_att + k_sh) * inv_sh, b1L = (aL * back_att - k_sh) * inv_sh;
         float b0R = (aR * back_att + k_sh) * inv_sh, b1R = (aR * back_att - k_sh) * inv_sh;
@@ -426,20 +430,22 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
         float A = powf(10.0f, notch_db / 40.0f);
         float w0 = 2.0f * 3.14159265f * notch_hz / sr;
         float cw = cosf(w0), sw = sinf(w0);
-        float q_alpha = sw / (2.0f * 2.2f);
+        float q_alpha = sw / (2.0f * 2.0f);
         float pb0 = 1.0f + q_alpha * A, pb1 = -2.0f * cw, pb2 = 1.0f - q_alpha * A;
         float pa0 = 1.0f + q_alpha / A, pa1 = -2.0f * cw, pa2 = 1.0f - q_alpha / A;
         float ip0 = 1.0f / pa0;
         pb0 *= ip0; pb1 *= ip0; pb2 *= ip0; pa1 *= ip0; pa2 *= ip0;
 
         float cur_dL = s->cur_dL, cur_dR = s->cur_dR;
+        float tgt_cg = s->cg_gain, cg = s->cur_gain;
         int wp = s->wpos;
         float shLx1 = s->shLx1, shLy1 = s->shLy1, shRx1 = s->shRx1, shRy1 = s->shRy1;
         float bqLx1 = s->bqLx1, bqLx2 = s->bqLx2, bqLy1 = s->bqLy1, bqLy2 = s->bqLy2;
         float bqRx1 = s->bqRx1, bqRx2 = s->bqRx2, bqRy1 = s->bqRy1, bqRy2 = s->bqRy2;
 
         for (n = 0; n < len; n++) {
-            float x = in[(size_t)n * (size_t)inch];
+            cg += (tgt_cg - cg) * 0.01f;
+            float x = in[(size_t)n * (size_t)inch] * cg;
             s->dly[wp] = x;
             cur_dL += (tgt_dL - cur_dL) * 0.01f;
             cur_dR += (tgt_dR - cur_dR) * 0.01f;
@@ -457,19 +463,19 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
             float yR = b0R * dR + b1R * shRx1 - a1_sh * shRy1;
             shRx1 = dR; shRy1 = yR;
 
-            float oL = pb0 * yL + pb1 * bqLx1 + pb2 * bqLx2 - pa1 * bqLy1 - pa2 * bqLy2;
-            bqLx2 = bqLx1; bqLx1 = yL; bqLy2 = bqLy1; bqLy1 = oL;
-            float oR = pb0 * yR + pb1 * bqRx1 + pb2 * bqRx2 - pa1 * bqRy1 - pa2 * bqRy2;
-            bqRx2 = bqRx1; bqRx1 = yR; bqRy2 = bqRy1; bqRy1 = oR;
+            float oL = (pb0 * yL + pb1 * bqLx1 + pb2 * bqLx2 - pa1 * bqLy1 - pa2 * bqLy2) * gL;
+            bqLx2 = bqLx1; bqLx1 = yL; bqLy2 = bqLy1; bqLy1 = oL / (gL > 0.01f ? gL : 1.0f);
+            float oR = (pb0 * yR + pb1 * bqRx1 + pb2 * bqRx2 - pa1 * bqRy1 - pa2 * bqRy2) * gR;
+            bqRx2 = bqRx1; bqRx1 = yR; bqRy2 = bqRy1; bqRy1 = oR / (gR > 0.01f ? gR : 1.0f);
 
             float *po = out + (size_t)n * (size_t)outch;
-            po[0] = oL;
-            po[1] = oR;
+            po[0] = (oL > 0.95f || oL < -0.95f) ? tanhf(oL) : oL;
+            po[1] = (oR > 0.95f || oR < -0.95f) ? tanhf(oR) : oR;
             { int c; for (c = 2; c < outch; c++) po[c] = 0.0f; }
             wp = (wp + 1) & (HRTF_DLY_N - 1);
         }
 
-        s->wpos = wp; s->cur_dL = cur_dL; s->cur_dR = cur_dR;
+        s->wpos = wp; s->cur_dL = cur_dL; s->cur_dR = cur_dR; s->cur_gain = cg;
         s->shLx1 = shLx1; s->shLy1 = shLy1; s->shRx1 = shRx1; s->shRy1 = shRy1;
         s->bqLx1 = bqLx1; s->bqLx2 = bqLx2; s->bqLy1 = bqLy1; s->bqLy2 = bqLy2;
         s->bqRx1 = bqRx1; s->bqRx2 = bqRx2; s->bqRy1 = bqRy1; s->bqRy2 = bqRy2;
