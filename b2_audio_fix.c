@@ -196,7 +196,7 @@ static SndFmt_t p_sndGetFormat;
 static ChMix_t p_chSpeakerMix;
 static ChMix_t o_setSpeakerMix;
 static ChPl_t o_set3DPanLevel;
-static ChPlayQ_t p_chIsPlaying;
+static ChPlayQ_t p_chIsPlaying, p_chGetPaused;
 static ChSetCG_t o_setChannelGroup;
 static SysListen_t o_set3DListener;
 static Ch3DAttr_t o_set3DAttr;
@@ -598,25 +598,28 @@ static int __stdcall set3dattr_hook(void *ch, const FmodVec *pos, const FmodVec 
     if (pos && (cfg.hrtf_on || g_atmos_on) && g_pool_ready) {
         SpatialSlot *s = pool_find(ch);
         if (!s && o_setChannelGroup) {
-            /* fmod_event.dll often sets FMOD_3D after playSound: acquire Atmos/HRTF slot here too,
-               but skip muted/silent (gain < 0.02) background events so they don't waste the 16 Atmos slots! */
-            void *prev_grp = NULL;
-            float g = 1.0f;
-            if (p_chGetCG) p_chGetCG(ch, &prev_grp);
-            if (prev_grp) g = calc_group_gain(prev_grp);
-            if (g >= 0.02f) {
-                s = pool_acquire(ch);
-                if (s && s->cg) {
-                    if (prev_grp && prev_grp != s->cg) {
-                        s->parent_cg = prev_grp;
-                        s->cg_gain = g;
+            /* Only move a channel to an Atmos/HRTF ChannelGroup while it is still PAUSED!
+               Moving an already-playing channel across ChannelGroups mid-waveform causes audible pops. */
+            unsigned char is_paused = 0;
+            if (p_chGetPaused && p_chGetPaused(ch, &is_paused) == 0 && is_paused) {
+                void *prev_grp = NULL;
+                float g = 1.0f;
+                if (p_chGetCG) p_chGetCG(ch, &prev_grp);
+                if (prev_grp) g = calc_group_gain(prev_grp);
+                if (g >= 0.02f) {
+                    s = pool_acquire(ch);
+                    if (s && s->cg) {
+                        if (prev_grp && prev_grp != s->cg) {
+                            s->parent_cg = prev_grp;
+                            s->cg_gain = g;
+                        }
+                        if (o_set3DPanLevel) o_set3DPanLevel(ch, 0.0f);
+                        if (o_setSpeakerMix) o_setSpeakerMix(ch, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                        else if (p_chSpeakerMix) p_chSpeakerMix(ch, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                        o_setChannelGroup(ch, s->cg);
+                        if (InterlockedIncrement(&g_slot_logs) <= 30)
+                            logf_("[%s] 3D event -> slot %d (gain=%.2f via paused set3DAttributes)", g_atmos_on ? "SpatialAtmos" : "HRTF", (int)(s - g_slots), s->cg_gain);
                     }
-                    if (o_set3DPanLevel) o_set3DPanLevel(ch, 0.0f);
-                    if (o_setSpeakerMix) o_setSpeakerMix(ch, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-                    else if (p_chSpeakerMix) p_chSpeakerMix(ch, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-                    o_setChannelGroup(ch, s->cg);
-                    if (InterlockedIncrement(&g_slot_logs) <= 30)
-                        logf_("[%s] 3D event -> slot %d (gain=%.2f via set3DAttributes)", g_atmos_on ? "SpatialAtmos" : "HRTF", (int)(s - g_slots), s->cg_gain);
                 }
             }
         } else if (s && s->parent_cg) {
@@ -869,6 +872,7 @@ static void install_hooks(void)
         p_sndGetFormat = (SndFmt_t)GetProcAddress(fm, "?getFormat@Sound@FMOD@@QAG?AW4FMOD_RESULT@@PAW4FMOD_SOUND_TYPE@@PAW4FMOD_SOUND_FORMAT@@PAH2@Z");
         p_chSpeakerMix = (ChMix_t)GetProcAddress(fm, "?setSpeakerMix@Channel@FMOD@@QAG?AW4FMOD_RESULT@@MMMMMMMM@Z");
         p_chIsPlaying = (ChPlayQ_t)GetProcAddress(fm, "?isPlaying@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PA_N@Z");
+        p_chGetPaused = (ChPlayQ_t)GetProcAddress(fm, "?getPaused@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PA_N@Z");
 
         o_init = (SysInit_t)hook_fn(fm, "?init@System@FMOD@@QAG?AW4FMOD_RESULT@@HIPAX@Z", "fmodex::System::init", (void *)init_hook, PRO6, 6);
         o_set3DPanLevel = (ChPl_t)hook_fn(fm, "?set3DPanLevel@Channel@FMOD@@QAG?AW4FMOD_RESULT@@M@Z", "fmodex::Channel::set3DPanLevel", (void *)set3dpanlevel_hook, PRO6, 6);
