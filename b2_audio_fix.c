@@ -780,8 +780,10 @@ static int __stdcall cat_setvol_hook(void *cat, float vol)
         int idx = 0;
         char *name = NULL;
         if (p_catGetInfo(cat, &idx, &name) == 0 && name) {
-            int is_wpn = stristr_has(name, "weapon") || stristr_has(name, "gun") || stristr_has(name, "wpn");
-            if (InterlockedIncrement(&g_cat_logs) <= 40)
+            /* Match parent "Weapons" category only so ALL weapons (Drill, Rivet Gun, Shotgun,
+               Machine Gun, Speargun, Launcher) get the same boost without double-boosting */
+            int is_wpn = (_stricmp(name, "Weapons") == 0);
+            if (InterlockedIncrement(&g_cat_logs) <= 60)
                 logf_("[Category] \"%s\" vol=%.3f%s", name, vol, is_wpn ? " (WEAPON BOOST)" : "");
             if (is_wpn) {
                 vol = clampf(vol * cfg.weapon_boost, 0.0f, 2.0f);
