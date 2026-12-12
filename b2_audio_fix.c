@@ -23,7 +23,7 @@
 #include <math.h>
 #include "spatial_atmos.h"
 
-#define B2AF_VERSION "1.0"
+#define B2AF_VERSION "1.1"
 
 /* ------------------------------------------------------------------ log */
 static FILE *g_log;
@@ -823,17 +823,6 @@ static int __stdcall ev_setreverb_hook(void *evsys, const FmodReverbProps *props
         }
     }
     return o_evSetReverb(evsys, props);
-}
-
-static int stristr_has(const char *s, const char *needle)
-{
-    size_t nl;
-    if (!s || !needle) return 0;
-    nl = strlen(needle);
-    for (; *s; s++) {
-        if (_strnicmp(s, needle, nl) == 0) return 1;
-    }
-    return 0;
 }
 
 static int __stdcall cat_setvol_hook(void *cat, float vol)
