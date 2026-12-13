@@ -1,7 +1,7 @@
 #include <winver.h>
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,2,1,0
+PRODUCTVERSION 1,2,1,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_DLL
 BEGIN
@@ -10,11 +10,11 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "FileDescription", "BioShock 2 Remastered Audio Fix (Surround, Dolby Atmos 3D, HRTF & Reverb)"
-      VALUE "FileVersion", "1.1"
+      VALUE "FileVersion", "1.2.1"
       VALUE "InternalName", "dsound"
       VALUE "OriginalFilename", "dsound.dll"
       VALUE "ProductName", "BioShock 2 Remastered Audio Fix"
-      VALUE "ProductVersion", "1.1"
+      VALUE "ProductVersion", "1.2.1"
     END
   END
   BLOCK "VarFileInfo"

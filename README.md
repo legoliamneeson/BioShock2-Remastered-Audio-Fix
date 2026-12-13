@@ -2,6 +2,10 @@
 
 Runtime in-memory audio fix for **BioShock 2 Remastered** (`Build\Final\Bioshock2HD.exe`). No game files are modified.
 
+## v1.2.1 spatial mix
+
+[Mix settings and routing](Mix-notes.md) cover smoother turns, height ambience, center recovery and the 72-voice pool. To build the 32-bit proxy, run `build_clang.bat` from an x86 Visual Studio developer prompt with Clang and the Windows SDK installed.
+
 ## Features
 - **Surround & Dolby Atmos Rear-Bleed Fix (`SurroundFrontFix=1`):** Keeps 2D sounds strictly on Front Left/Right and snaps player-origin 3D sounds (`dist < 45`, like your Rivet Gun/Drill/Shotgun) forward so gunshots never bleed into rear speakers in 5.1 / 7.1 / Atmos.
 - **Windows Spatial Audio / Dolby Atmos 3D Objects (`SpatialAtmos=1`):** Routes up to 16 simultaneous 3D mono sounds as real `(x, y, z)` dynamic Atmos objects (with vertical height for up-firing soundbar/AVR drivers) plus a 7.1 static bed. Auto-falls back to normal FMOD 7.1 if Windows Spatial Sound isn't active.

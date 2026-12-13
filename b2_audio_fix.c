@@ -23,7 +23,7 @@
 #include <math.h>
 #include "spatial_atmos.h"
 
-#define B2AF_VERSION "1.1"
+#define B2AF_VERSION "1.2.1"
 
 /* ------------------------------------------------------------------ log */
 static FILE *g_log;
@@ -104,6 +104,8 @@ static void load_config(void)
     }
     cfg.surround_front_fix = GetPrivateProfileIntW(L"Audio", L"SurroundFrontFix", 1, ini) != 0;
     cfg.spatial_atmos = GetPrivateProfileIntW(L"Audio", L"SpatialAtmos", 0, ini) != 0;
+    atmos_set_height_gain(GetPrivateProfileIntW(L"Audio", L"HeightAmbience", 65, ini) / 100.0f);
+    atmos_set_center_fill(GetPrivateProfileIntW(L"Audio", L"CenterFill", 18, ini) / 100.0f);
     cfg.hrtf_on = cfg.spatial_atmos ? 0 : (GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0);
     cfg.reverb_fix = GetPrivateProfileIntW(L"Audio", L"ReverbFix", 0, ini) != 0;
     cfg.min_channels = GetPrivateProfileIntW(L"Audio", L"MinChannels", 256, ini);
@@ -189,7 +191,7 @@ static SetI_t p_setSoftwareChannels;
 static ObjPtr_t p_getAdvanced, p_setAdvanced;
 static ObjPtr2_t p_createDSP, p_cgAddDSP, p_createCG;
 typedef int (__stdcall *CGGetVol_t)(void *, float *);
-static ObjPtr_t p_cgAddGroup, p_getMasterCG, p_chGetCG, p_cgGetParent;
+static ObjPtr_t p_getCurrentSound, p_cgAddGroup, p_getMasterCG, p_chGetCG, p_cgGetParent;
 static CGGetVol_t p_cgGetVol;
 static SndMode_t p_chGetMode;
 static SndFmt_t p_sndGetFormat;
@@ -215,7 +217,7 @@ static volatile int g_atmos_on;
 static LONG g_play_logs, g_near_logs, g_slot_logs, g_rev_logs, g_cat_logs, g_lis_logs;
 
 /* ------------------------------------------- HRTF / SpatialAtmos pool */
-#define POOL_MAX 32
+#define POOL_MAX ATMOS_MAX_VOICES
 #define HRTF_DLY_N 64
 
 typedef struct {
@@ -226,7 +228,7 @@ typedef struct {
     volatile float px, py, pz;
     volatile float pan_level;
     volatile float cg_gain;
-    float cur_gain;
+    float cur_gain, bed_send;
     volatile int pos_valid;
     float dly[HRTF_DLY_N];
     int wpos;
@@ -274,6 +276,14 @@ static int __stdcall slot_release(DspState *st)
     return 0;
 }
 
+static int is_mono_event(void *ch)
+{
+    void *snd = NULL;
+    int ty, fmt, nch, bits;
+    return p_getCurrentSound && p_sndGetFormat && !p_getCurrentSound(ch, &snd) && snd &&
+           !p_sndGetFormat(snd, &ty, &fmt, &nch, &bits) && nch == 1;
+}
+
 static float calc_group_gain(void *grp)
 {
     float g = 1.0f;
@@ -286,9 +296,9 @@ static float calc_group_gain(void *grp)
         grp = par;
         depth++;
     }
-    /* Gentle sqrt curve keeps quiet ambience/water tame while bringing 3D Atmos objects
-       (which fmod_event nested categories attenuate to ~0.13) back up to full 3D presence */
-    return clampf(sqrtf(clampf(g, 0.0f, 2.0f)), 0.0f, 1.35f);
+    /* Limit makeup gain to 1.5x so quiet categories keep their dynamics. */
+    float shaped = sqrtf(clampf(g, 0.0f, 2.0f));
+    return fminf(1.35f, g_atmos_on ? fminf(shaped, 1.5f*g) : shaped);
 }
 
 static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned len, int inch, int outch)
@@ -322,13 +332,13 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
                     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
                     /* BioShock 2 FMOD coords are in meters/scaled units: ONLY snap exact origin (dist < 0.5)
                        so nearby world objects (1m+) stay 100% directional!
-                       Use a crisp 1.2m..2.5m sphere + 1.8x vertical height boost for up-firing Atmos drivers. */
+                       Use a crisp 1.2m..2.5m sphere + curved vertical projection for up-firing Atmos drivers. */
                     float t = clampf((dist - 0.3f) / 0.7f, 0.0f, 1.0f);
                     t = t * t * (3.0f - 2.0f * t);
                     float dm = clampf(dist * 0.25f, 1.2f, 2.5f);
                     float scale = (dist > 1e-4f) ? (dm / dist) : 0.0f;
                     float tx = (dx * rx + dy * ry + dz * rz) * scale;
-                    float ty = (dx * lu.x + dy * lu.y + dz * lu.z) * scale * 1.8f;
+                    float ty = (dx * lu.x + dy * lu.y + dz * lu.z) * scale;
                     float tz = -(dx * lf.x + dy * lf.y + dz * lf.z) * scale;
                     sx = tx * t;
                     sy = ty * t;
@@ -337,37 +347,8 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
                 }
             }
         }
-        {
-            /* Smoothly slew EventCategory gain per-sample (eliminates gain-step pops) + tanhf soft-clip */
-            float tgt_g = s->cg_gain;
-            float cg = s->cur_gain;
-            float tmp[1024];
-            unsigned off = 0;
-            while (off < len) {
-                unsigned blk = len - off;
-                unsigned k;
-                if (blk > 1024) blk = 1024;
-                for (k = 0; k < blk; k++) {
-                    cg += (tgt_g - cg) * 0.01f;
-                    float v = in[(size_t)(off + k) * (size_t)inch] * cg;
-                    if (v > 0.95f || v < -0.95f) v = tanhf(v);
-                    tmp[k] = v;
-                }
-                atmos_push_obj(slot_idx, tmp, blk, 1, sx, sy, sz, valid);
-                off += blk;
-            }
-            s->cur_gain = cg;
-        }
-        /* Keep a light (-22 dB) send into the room reverb bed so 3D Atmos objects
-           stay crisp & pronounced while still exciting overhead reverb */
-        for (n = 0; n < len; n++) {
-            float rev = in[(size_t)n * (size_t)inch] * 0.08f;
-            float *po = out + (size_t)n * (size_t)outch;
-            int c;
-            po[0] = rev;
-            if (outch > 1) po[1] = rev;
-            for (c = 2; c < outch; c++) po[c] = 0.0f;
-        }
+        atmos_mix_source(slot_idx, in, out, len, inch, outch, sx, sy, sz, valid,
+                         s->cg_gain, &s->cur_gain, &s->bed_send);
         return 0;
     }
 
@@ -491,10 +472,10 @@ static DspDesc g_slot_desc = {
 static void pool_init(void *sys)
 {
     void *master = NULL;
-    int i, ok = 0, limit = POOL_MAX;
+    int i, ok = 0, limit = 32;
     if ((!cfg.hrtf_on && !g_atmos_on) || !sys || !p_createCG || !p_createDSP || !p_cgAddDSP || !p_cgAddGroup) return;
     if (g_atmos_on) {
-        limit = atmos_max_dyn();
+        limit = ATMOS_MAX_VOICES;
         if (limit > POOL_MAX) limit = POOL_MAX;
         if (limit <= 0) return;
     }
@@ -546,7 +527,7 @@ static SpatialSlot *pool_acquire(void *ch)
     if (!slot) {
         for (i = 0; i < g_pool_count; i++) {
             unsigned char playing = 0;
-            if (!g_slots[i].cg) continue;
+            if (!g_slots[i].cg || (g_atmos_on && atmos_obj_pending(i))) continue;
             if (!g_slots[i].ch || (p_chIsPlaying && (p_chIsPlaying(g_slots[i].ch, &playing) != 0 || !playing))) {
                 slot = &g_slots[i];
                 break;
@@ -554,6 +535,8 @@ static SpatialSlot *pool_acquire(void *ch)
         }
     }
     if (slot) {
+        if (g_atmos_on) atmos_reset_obj((int)(slot - g_slots));
+        slot->bed_send = 0.70f;
         slot->ch = ch;
         slot->parent_cg = NULL;
         slot->pos_valid = 0;
@@ -576,7 +559,7 @@ static int __stdcall setmode_hook(void *ch, unsigned mode)
     int r = o_chSetMode(ch, mode);
     if (r == 0 && (mode & 0x10) && (cfg.hrtf_on || g_atmos_on) && g_pool_ready && o_setChannelGroup && !pool_find(ch)) {
         unsigned char is_paused = 0;
-        if (p_chGetPaused && p_chGetPaused(ch, &is_paused) == 0 && is_paused) {
+        if (p_chGetPaused && p_chGetPaused(ch, &is_paused) == 0 && is_paused && is_mono_event(ch)) {
             void *prev_grp = NULL;
             float g = 1.0f;
             if (p_chGetCG) p_chGetCG(ch, &prev_grp);
@@ -641,7 +624,7 @@ static int __stdcall set3dattr_hook(void *ch, const FmodVec *pos, const FmodVec 
             /* Only move a channel to an Atmos/HRTF ChannelGroup while it is still PAUSED!
                Moving an already-playing channel across ChannelGroups mid-waveform causes audible pops. */
             unsigned char is_paused = 0;
-            if (p_chGetPaused && p_chGetPaused(ch, &is_paused) == 0 && is_paused) {
+            if (p_chGetPaused && p_chGetPaused(ch, &is_paused) == 0 && is_paused && is_mono_event(ch)) {
                 void *prev_grp = NULL;
                 float g = 1.0f;
                 if (p_chGetCG) p_chGetCG(ch, &prev_grp);
@@ -706,7 +689,7 @@ static int __stdcall playsound_hook(void *sys, int chidx, void *snd, int paused,
                         logf_("[%s] 3D mono -> slot %d", g_atmos_on ? "SpatialAtmos" : "HRTF", (int)(s - g_slots));
                 }
             } else if (cfg.surround_front_fix && g_spkmode >= 3 && p_chSpeakerMix) {
-                if (!is3d) {
+                if (!is3d && nch <= 2) {
                     p_chSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
                 }
                 if (InterlockedIncrement(&g_play_logs) <= 30)
@@ -794,13 +777,16 @@ static int __stdcall init_hook(void *sys, int maxch, unsigned flags, void *extra
         if (cfg.spatial_atmos) {
             if (atmos_start(g_rate, logf_)) {
                 void *master = NULL, *bed_dsp = NULL, *conn = NULL;
-                g_atmos_on = 1;
                 if (p_getMasterCG && p_getMasterCG(sys, &master) == 0 && master &&
                     p_createDSP && p_createDSP(sys, &g_atmos_bed_desc, &bed_dsp) == 0 && bed_dsp &&
                     p_cgAddDSP && p_cgAddDSP(master, bed_dsp, &conn) == 0) {
                     logf_("[ok] [SpatialAtmos] Master 7.1 bed tap connected");
+                    g_atmos_on = 1;
+                    pool_init(sys);
+                } else {
+                    logf_("[SpatialAtmos] Master tap unavailable; retaining native FMOD");
+                    atmos_stop();
                 }
-                pool_init(sys);
             }
         } else if (cfg.hrtf_on) {
             pool_init(sys);
@@ -812,17 +798,22 @@ static int __stdcall init_hook(void *sys, int maxch, unsigned flags, void *extra
 /* ------------------------------------------- fmod_event.dll BioShock 2 hooks */
 static FmodReverbProps g_last_reverb;
 static int g_have_reverb;
+static void *g_reverb_owner;
 
 static int __stdcall ev_setreverb_hook(void *evsys, const FmodReverbProps *props)
 {
     if (cfg.reverb_fix && props) {
         /* Only cache strictly valid millibel Room values [-9999 .. 0] */
+        if (g_reverb_owner != evsys) {
+            g_have_reverb = 0;
+            g_reverb_owner = evsys;
+        }
         if (props->Room > -9999 && props->Room <= 0 && props->DecayTime > 0.05f && props->DecayTime < 20.0f) {
             g_last_reverb = *props;
             g_have_reverb = 1;
             if (InterlockedIncrement(&g_rev_logs) <= 20)
                 logf_("[ReverbFix] cached room reverb (Env=%d Room=%d Decay=%.2fs)", props->Environment, props->Room, props->DecayTime);
-        } else if (props->Room == -10000 && g_have_reverb) {
+        } else if (props->Room == -10000 && g_have_reverb && props->Environment == g_last_reverb.Environment) {
             if (InterlockedIncrement(&g_rev_logs) <= 20)
                 logf_("[ReverbFix] blocked reverb wipe; restoring Env=%d Room=%d", g_last_reverb.Environment, g_last_reverb.Room);
             return o_evSetReverb(evsys, &g_last_reverb);
@@ -894,6 +885,7 @@ static void install_hooks(void)
         p_createCG = (ObjPtr2_t)GetProcAddress(fm, "?createChannelGroup@System@FMOD@@QAG?AW4FMOD_RESULT@@PBDPAPAVChannelGroup@2@@Z");
         p_cgAddGroup = (ObjPtr_t)GetProcAddress(fm, "?addGroup@ChannelGroup@FMOD@@QAG?AW4FMOD_RESULT@@PAV12@@Z");
         p_getMasterCG = (ObjPtr_t)GetProcAddress(fm, "?getMasterChannelGroup@System@FMOD@@QAG?AW4FMOD_RESULT@@PAPAVChannelGroup@2@@Z");
+        p_getCurrentSound = (ObjPtr_t)GetProcAddress(fm, "?getCurrentSound@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PAPAVSound@2@@Z");
         p_chGetCG = (ObjPtr_t)GetProcAddress(fm, "?getChannelGroup@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PAPAVChannelGroup@2@@Z");
         p_cgGetParent = (ObjPtr_t)GetProcAddress(fm, "?getParentGroup@ChannelGroup@FMOD@@QAG?AW4FMOD_RESULT@@PAPAV12@@Z");
         p_cgGetVol = (CGGetVol_t)GetProcAddress(fm, "?getVolume@ChannelGroup@FMOD@@QAG?AW4FMOD_RESULT@@PAM@Z");
