@@ -2,7 +2,7 @@
 
 Runtime in-memory audio fix for **BioShock 2 Remastered** (`Build\Final\Bioshock2HD.exe`). No game files are modified.
 
-## v1.2.1 spatial mix
+## v1.2.2 spatial mix
 
 [Mix settings and routing](Mix-notes.md) cover smoother turns, height ambience, center recovery and the 72-voice pool. To build the 32-bit proxy, run `build_clang.bat` from an x86 Visual Studio developer prompt with Clang and the Windows SDK installed.
 

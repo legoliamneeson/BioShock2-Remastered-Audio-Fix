@@ -23,7 +23,7 @@
 #include <math.h>
 #include "spatial_atmos.h"
 
-#define B2AF_VERSION "1.2.1"
+#define B2AF_VERSION "1.2.2"
 
 /* ------------------------------------------------------------------ log */
 static FILE *g_log;
@@ -330,12 +330,11 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
                     rx /= rl; ry /= rl; rz /= rl;
                     float dx = s->px - lp.x, dy = s->py - lp.y, dz = s->pz - lp.z;
                     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-                    /* BioShock 2 FMOD coords are in meters/scaled units: ONLY snap exact origin (dist < 0.5)
-                       so nearby world objects (1m+) stay 100% directional!
-                       Use a crisp 1.2m..2.5m sphere + curved vertical projection for up-firing Atmos drivers. */
-                    float t = clampf((dist - 0.3f) / 0.7f, 0.0f, 1.0f);
+                    /* BioShock 2 FMOD coords are in meters/scaled units: ONLY snap exact origin (dist < 0.25)
+                       so nearby world objects (0.7m+) stay 100% directional on a tight 1.0m..1.8m Atmos dome! */
+                    float t = clampf((dist - 0.25f) / 0.45f, 0.0f, 1.0f);
                     t = t * t * (3.0f - 2.0f * t);
-                    float dm = clampf(dist * 0.25f, 1.2f, 2.5f);
+                    float dm = clampf(dist * 0.15f, 1.0f, 1.8f);
                     float scale = (dist > 1e-4f) ? (dm / dist) : 0.0f;
                     float tx = (dx * rx + dy * ry + dz * rz) * scale;
                     float ty = (dx * lu.x + dy * lu.y + dz * lu.z) * scale;
