@@ -25,11 +25,12 @@
 #include "steam_hrtf.h"
 
 static SteamHrtfEngine g_sh;
+static SteamHrtfMaster g_sh_master;
 static volatile int g_sh_ok;
 static wchar_t g_sh_dir[MAX_PATH];
 static char g_sh_sofa[MAX_PATH];
 
-#define B2AF_VERSION "1.2.2"
+#define B2AF_VERSION "1.4.0"
 
 /* ------------------------------------------------------------------ log */
 static FILE *g_log;
@@ -71,6 +72,8 @@ static struct {
     int surround_front_fix;
     int spatial_atmos;
     int hrtf_on;
+    int steam_air_shelf;
+    float turn_smooth_ms;
     int reverb_fix;
     float weapon_boost;
     int min_channels;
@@ -84,24 +87,35 @@ static const char DEFAULT_INI[] =
 "; 1 = keep 2D sounds and player-origin 3D sounds (gunshots/plasmids) on the\r\n"
 ";     front soundstage in 5.1/7.1/Atmos instead of bleeding into rear speakers\r\n"
 "SurroundFrontFix=1\r\n"
-"; 1 = Windows Spatial Audio / Dolby Atmos 3D objects (with height!) + 7.1 bed\r\n"
+"; 1 = Windows Spatial Audio / Dolby Atmos 3D objects (with height!) + 7.1.4 bed\r\n"
 ";     for Dolby Atmos Home Theater OR Dolby Atmos for Headphones (auto-falls back if inactive)\r\n"
 "SpatialAtmos=0\r\n"
-"; OutputMode: Auto | HomeTheater | Headphones\r\n"
+"; OutputMode: Auto | HomeTheater | Headphones | SteamHRTF\r\n"
 ";   Auto        = automatically detects Dolby Atmos for Headphones vs Home Theater\r\n"
 ";   Headphones  = natural elevation, crisp 25ms turns, 0% height bleed, 0% center fill, 64 dynamic objects\r\n"
 ";   HomeTheater = soundbar/AVR elevation lift, height ambience bed, center fill\r\n"
+";   SteamHRTF   = Valve Steam Audio 4.8.1 3D Binaural HRTF (free, no Dolby license required)\r\n"
 "OutputMode=Auto\r\n"
-"; 1 = per-source 3D spherical HRTF (azimuth + vertical elevation) for HEADPHONES\r\n"
-";     (forces stereo binaural output; keep 0 for surround speakers / soundbars)\r\n"
+"; Optional custom SOFA HRTF file path when using SteamHRTF (blank = built-in MIT KEMAR)\r\n"
+"SteamHRTFSofa=\r\n"
+"; 1 = MIT KEMAR diffuse-field air-shelf (+1.8 dB > 4.5 kHz, auto-off for custom SOFA)\r\n"
+"SteamHRTFAirShelf=1\r\n"
+"; 1 = per-source 3D binaural HRTF for HEADPHONES (keep 0 for speakers/soundbars)\r\n"
 "HRTF=0\r\n"
 "; 1 = prevent room reverb from getting wiped/stuck off after menus & vending\r\n"
 "ReverbFix=1\r\n"
-"; Multiplier for player weapon EventCategories (e.g. 1.5 to boost quiet guns,\r\n"
+"; Multiplier for player weapon EventCategories (e.g. 1.4 to boost quiet guns,\r\n"
 "; 1.0 = untouched; works alongside or instead of SoundMixStates.ini)\r\n"
 "WeaponBoost=1.0\r\n"
 "; Minimum FMOD virtual channels (prevents audio dropouts in Big Daddy fights)\r\n"
 "MinChannels=256\r\n"
+"; Height ambience (0-200) and center fill (0-60), in percent (Home Theater only)\r\n"
+"HeightAmbience=65\r\n"
+"CenterFill=18\r\n"
+"; Optional gain trims in dB (-12 to +12) and turn smoothing in ms (0 = Auto)\r\n"
+"DynamicGainDb=0\r\n"
+"BedGainDb=0\r\n"
+"TurnSmoothingMs=0\r\n"
 "[Debug]\r\n"
 "LogFile=0\r\n";
 
@@ -136,9 +150,20 @@ static void load_config(void)
     }
     atmos_set_height_gain(GetPrivateProfileIntW(L"Audio", L"HeightAmbience", 65, ini) / 100.0f);
     atmos_set_center_fill(GetPrivateProfileIntW(L"Audio", L"CenterFill", 18, ini) / 100.0f);
+    {
+        wchar_t fbuf[64] = {0};
+        GetPrivateProfileStringW(L"Audio", L"DynamicGainDb", L"0", fbuf, 64, ini);
+        atmos_set_dyn_gain_db((float)_wtof(fbuf));
+        GetPrivateProfileStringW(L"Audio", L"BedGainDb", L"0", fbuf, 64, ini);
+        atmos_set_bed_gain_db((float)_wtof(fbuf));
+        GetPrivateProfileStringW(L"Audio", L"TurnSmoothingMs", L"0", fbuf, 64, ini);
+        cfg.turn_smooth_ms = (float)_wtof(fbuf);
+        atmos_set_turn_smooth_ms(cfg.turn_smooth_ms);
+    }
+    cfg.steam_air_shelf = GetPrivateProfileIntW(L"Audio", L"SteamHRTFAirShelf", 1, ini) != 0;
     if (!cfg.hrtf_on)
         cfg.hrtf_on = cfg.spatial_atmos ? 0 : (GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0);
-    cfg.reverb_fix = GetPrivateProfileIntW(L"Audio", L"ReverbFix", 0, ini) != 0;
+    cfg.reverb_fix = GetPrivateProfileIntW(L"Audio", L"ReverbFix", 1, ini) != 0;
     cfg.min_channels = GetPrivateProfileIntW(L"Audio", L"MinChannels", 256, ini);
     cfg.log_file = GetPrivateProfileIntW(L"Debug", L"LogFile", 0, ini) != 0;
     GetPrivateProfileStringW(L"Audio", L"WeaponBoost", L"1.0", buf, 64, ini);
@@ -295,6 +320,21 @@ static DspDesc g_atmos_bed_desc = {
     NULL, NULL, NULL, atmos_bed_read, NULL,
     0, NULL, NULL, NULL, NULL, 0, 0, NULL };
 
+static int __stdcall steam_master_read(DspState *st, float *in, float *out, unsigned len, int inch, int outch)
+{
+    (void)st;
+    if (in != out && len > 0 && outch > 0)
+        memcpy(out, in, (size_t)len * (size_t)outch * sizeof(float));
+    if (g_sh_ok && out && len > 0 && outch >= 2)
+        steam_hrtf_master_process(&g_sh_master, out, len, outch);
+    return 0;
+}
+
+static DspDesc g_steam_master_desc = {
+    "BioShock2 SteamHRTF Master", 0x00010000, 0,
+    NULL, NULL, NULL, steam_master_read, NULL,
+    0, NULL, NULL, NULL, NULL, 0, 0, NULL };
+
 static int __stdcall slot_create(DspState *st)
 {
     int idx = g_pool_init_idx;
@@ -403,11 +443,16 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
                     rx /= rl; ry /= rl; rz /= rl;
                     float ddx = s->px - lp.x, ddy = s->py - lp.y, ddz = s->pz - lp.z;
                     float dist = sqrtf(ddx * ddx + ddy * ddy + ddz * ddz);
-                    if (dist >= 0.5f) {
-                        dx_u = (ddx * rx + ddy * ry + ddz * rz) / dist;
-                        dy_u = (ddx * lu.x + ddy * lu.y + ddz * lu.z) / dist;
-                        dz_u = -(ddx * lf.x + ddy * lf.y + ddz * lf.z) / dist;
-                        blend = clampf(pan, 0.0f, 1.0f);
+                    /* Smoothstep near-field blend (0.25..0.75m) matching Atmos — zero hard pop at threshold! */
+                    if (dist > 1e-4f) {
+                        float t = clampf((dist - 0.25f) / 0.50f, 0.0f, 1.0f);
+                        t = t * t * (3.0f - 2.0f * t);
+                        if (t > 0.001f) {
+                            dx_u = (ddx * rx + ddy * ry + ddz * rz) / dist;
+                            dy_u = (ddx * lu.x + ddy * lu.y + ddz * lu.z) / dist;
+                            dz_u = -(ddx * lf.x + ddy * lf.y + ddz * lf.z) / dist;
+                            blend = clampf(pan * t, 0.0f, 1.0f);
+                        }
                     }
                 }
             }
@@ -426,8 +471,8 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
             for (n = 0; n < blk; n++) {
                 float oL = lr_blk[n * 2 + 0], oR = lr_blk[n * 2 + 1];
                 float *po = out + (size_t)(off + n) * (size_t)outch;
-                po[0] = (oL > 0.95f || oL < -0.95f) ? tanhf(oL) : oL;
-                po[1] = (oR > 0.95f || oR < -0.95f) ? tanhf(oR) : oR;
+                po[0] = steam_hrtf_soft_clip(oL, 0.88f, 0.98f);
+                po[1] = steam_hrtf_soft_clip(oR, 0.88f, 0.98f);
                 { int c; for (c = 2; c < outch; c++) po[c] = 0.0f; }
             }
             off += blk;
@@ -534,8 +579,8 @@ static int __stdcall slot_dsp_read(DspState *st, float *in, float *out, unsigned
             bqRx2 = bqRx1; bqRx1 = yR; bqRy2 = bqRy1; bqRy1 = oR / (gR > 0.01f ? gR : 1.0f);
 
             float *po = out + (size_t)n * (size_t)outch;
-            po[0] = (oL > 0.95f || oL < -0.95f) ? tanhf(oL) : oL;
-            po[1] = (oR > 0.95f || oR < -0.95f) ? tanhf(oR) : oR;
+            po[0] = steam_hrtf_soft_clip(oL, 0.88f, 0.98f);
+            po[1] = steam_hrtf_soft_clip(oR, 0.88f, 0.98f);
             { int c; for (c = 2; c < outch; c++) po[c] = 0.0f; }
             wp = (wp + 1) & (HRTF_DLY_N - 1);
         }
@@ -565,13 +610,24 @@ static void pool_init(void *sys)
     } else if (cfg.hrtf_on) {
         g_sh_ok = steam_hrtf_init(&g_sh, g_sh_dir, g_rate > 8000 ? g_rate : 48000, g_sh_sofa);
         if (g_sh_ok) {
-            limit = 48;
+            if (cfg.turn_smooth_ms >= 5.0f) g_sh.turn_smooth_ms = cfg.turn_smooth_ms;
+            steam_hrtf_master_init(&g_sh_master, g_rate > 8000 ? g_rate : 48000,
+                                   cfg.steam_air_shelf && !g_sh.using_sofa);
+            limit = 64;
             if (limit > POOL_MAX) limit = POOL_MAX;
-            logf_("[ok] Valve Steam Audio 4.8.1 Binaural HRTF loaded (%s)", g_sh.using_sofa ? g_sh_sofa : "MIT KEMAR");
+            logf_("[ok] Valve Steam Audio 4.8.1 Binaural HRTF loaded (%s, airShelf=%d, slots=%d)",
+                  g_sh.using_sofa ? g_sh_sofa : "MIT KEMAR", g_sh_master.air_shelf_on, limit);
         }
     }
     g_pool_count = limit;
     if (p_getMasterCG) p_getMasterCG(sys, &master);
+    if (g_sh_ok && master && p_createDSP && p_cgAddDSP) {
+        void *mdsp = NULL, *mconn = NULL;
+        if (p_createDSP(sys, &g_steam_master_desc, &mdsp) == 0 && mdsp &&
+            p_cgAddDSP(master, mdsp, &mconn) == 0) {
+            logf_("[ok] SteamHRTF Master air-shelf & linked stereo limiter connected");
+        }
+    }
     EnterCriticalSection(&g_pool_cs);
     for (i = 0; i < limit; i++) {
         char nm[24];
@@ -629,6 +685,7 @@ static SpatialSlot *pool_acquire(void *ch)
     }
     if (slot) {
         if (g_atmos_on) atmos_reset_obj((int)(slot - g_slots));
+        if (g_sh_ok) steam_hrtf_voice_request_reset(&slot->sh_v);
         slot->bed_send = 0.70f;
         slot->ch = ch;
         slot->parent_cg = NULL;
@@ -773,13 +830,22 @@ static int __stdcall playsound_hook(void *sys, int chidx, void *snd, int paused,
             int ty = 0, fm = 0, nch = 0, bits = 0;
             if (snd && p_sndGetFormat) p_sndGetFormat(snd, &ty, &fm, &nch, &bits);
             if ((cfg.hrtf_on || g_atmos_on) && g_pool_ready && is3d && nch == 1 && o_setChannelGroup) {
+                void *prev_grp = NULL;
+                float g = 1.0f;
+                if (p_chGetCG) p_chGetCG(*ch_out, &prev_grp);
+                if (prev_grp) g = calc_group_gain(prev_grp);
                 SpatialSlot *s = pool_acquire(*ch_out);
                 if (s && s->cg) {
+                    if (prev_grp && prev_grp != s->cg) {
+                        s->parent_cg = prev_grp;
+                        s->cg_gain = g;
+                    }
                     if (o_set3DPanLevel) o_set3DPanLevel(*ch_out, 0.0f);
-                    if (p_chSpeakerMix) p_chSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                    if (o_setSpeakerMix) o_setSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                    else if (p_chSpeakerMix) p_chSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
                     o_setChannelGroup(*ch_out, s->cg);
                     if (InterlockedIncrement(&g_slot_logs) <= 30)
-                        logf_("[%s] 3D mono -> slot %d", g_atmos_on ? "SpatialAtmos" : "HRTF", (int)(s - g_slots));
+                        logf_("[%s] 3D mono -> slot %d (gain=%.2f)", g_atmos_on ? "SpatialAtmos" : "HRTF", (int)(s - g_slots), s->cg_gain);
                 }
             } else if (cfg.surround_front_fix && g_spkmode >= 3 && p_chSpeakerMix) {
                 if (!is3d && nch <= 2) {
